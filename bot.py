@@ -23,6 +23,7 @@ bot = commands.Bot(command_prefix='!', intents=intents)
 PREFIXES = ['SBAN', 'SKICK', 'SMUTE', 'CBAN', 'CKICK', 'CMUTE', 'SD', 'CD']
 
 RULES = {}
+CHANNEL_ACTIONS = {}
 
 for key, value in os.environ.items():
     for prefix in PREFIXES:
@@ -33,6 +34,16 @@ for key, value in os.environ.items():
             patterns = [p.strip() for p in value.split(',') if p.strip()]
             if patterns:
                 RULES.setdefault((prefix, guild_id), []).extend(patterns)
+
+    for prefix, action in (('KICKALL', 'kick'), ('BANALL', 'ban')):
+        if key.startswith(prefix) and len(key) > len(prefix):
+            guild_id = key[len(prefix):]
+            if not guild_id.isdigit():
+                continue
+            channels = [c.strip() for c in value.split(',') if c.strip()]
+            for channel_id in channels:
+                if channel_id.isdigit():
+                    CHANNEL_ACTIONS[(int(channel_id), guild_id)] = action
 
 def get_action(prefix):
     if prefix.endswith('BAN'):
@@ -61,6 +72,27 @@ def has_perm(interaction, action):
     if action == 'delete':
         return perms.manage_messages
     return False
+
+async def purge_and_action(member, action, guild, trigger_message):
+    try:
+        if action == 'ban':
+            await member.ban(reason='Channel filter')
+        elif action == 'kick':
+            await member.kick(reason='Channel filter')
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+    for channel in guild.text_channels:
+        try:
+            async for msg in channel.history(limit=100):
+                if msg.author.id == member.id:
+                    await msg.delete()
+                elif msg.id == trigger_message.id:
+                    continue
+                else:
+                    break
+        except (discord.Forbidden, discord.HTTPException):
+            continue
 
 async def apply_action(message, action):
     member = message.author
@@ -102,7 +134,21 @@ def evaluate(content, guild_id):
 
 @bot.event
 async def on_message(message):
-    if message.author.bot or message.guild is None:
+    if message.guild is None:
+        await bot.process_commands(message)
+        return
+
+    channel_key = (message.channel.id, str(message.guild.id))
+    if channel_key in CHANNEL_ACTIONS:
+        action = CHANNEL_ACTIONS[channel_key]
+        if message.author.bot:
+            return
+        if message.author.id == message.guild.owner_id:
+            return
+        await purge_and_action(message.author, action, message.guild, message)
+        return
+
+    if message.author.bot:
         await bot.process_commands(message)
         return
 
@@ -112,36 +158,6 @@ async def on_message(message):
         return
 
     await bot.process_commands(message)
-
-@bot.event
-async def on_interaction(interaction):
-    if interaction.type != discord.InteractionType.application_command:
-        return
-    if interaction.guild is None or interaction.user.bot:
-        return
-
-    command_name = interaction.command.name if interaction.command else ''
-    action = evaluate(command_name, interaction.guild.id)
-    if not action:
-        return
-
-    member = interaction.user
-    try:
-        if action == 'ban':
-            await member.ban(reason='Automatic filter')
-        elif action == 'kick':
-            await member.kick(reason='Automatic filter')
-        elif action == 'mute':
-            await member.timeout(timedelta(hours=1), reason='Automatic filter')
-    except (discord.Forbidden, discord.HTTPException):
-        pass
-
-    if action == 'delete':
-        try:
-            if interaction.message:
-                await interaction.message.delete()
-        except discord.HTTPException:
-            pass
 
 @bot.tree.command(name='rules', description='Show the active filters for this server')
 async def rules(interaction: discord.Interaction):
@@ -157,6 +173,11 @@ async def rules(interaction: discord.Interaction):
         mode_label = 'starts with' if mode == 'start' else 'contains'
         patterns_label = ', '.join(f'`{p}`' for p in patterns)
         lines.append(f'**{prefix}** ({action}, {mode_label}): {patterns_label}')
+
+    for prefix, action in (('KICKALL', 'kick'), ('BANALL', 'ban')):
+        channels = [str(cid) for (cid, ggid) in CHANNEL_ACTIONS if ggid == gid]
+        if channels:
+            lines.append(f'**{prefix}** ({action}, any message): {", ".join(f"`{c}`" for c in channels)}')
 
     if not lines:
         await interaction.response.send_message('This server not have blacklist words', ephemeral=True)
@@ -215,6 +236,41 @@ async def removerule(interaction: discord.Interaction, prefix: discord.app_comma
     if not RULES[key]:
         del RULES[key]
     await interaction.response.send_message(f'Removed `{pattern}` from {prefix_value}.', ephemeral=True)
+
+@bot.tree.command(name='addchannel', description='Add a channel to KICKALL/BANALL')
+@discord.app_commands.describe(
+    action='Kick or ban on any message in the channel',
+    channel='Target channel'
+)
+@discord.app_commands.choices(action=[
+    discord.app_commands.Choice(name='kick', value='kick'),
+    discord.app_commands.Choice(name='ban', value='ban'),
+])
+async def addchannel(interaction: discord.Interaction, action: discord.app_commands.Choice[str], channel: discord.TextChannel):
+    needed = 'kick_members' if action.value == 'kick' else 'ban_members'
+    if not (interaction.user.guild_permissions.administrator or getattr(interaction.user.guild_permissions, needed)):
+        await interaction.response.send_message('You do not have permission to configure this.', ephemeral=True)
+        return
+
+    gid = str(interaction.guild_id)
+    CHANNEL_ACTIONS[(channel.id, gid)] = action.value
+    await interaction.response.send_message(f'Channel {channel.mention} set to `{action.value}` on any message.', ephemeral=True)
+
+@bot.tree.command(name='removechannel', description='Remove a channel from KICKALL/BANALL')
+@discord.app_commands.describe(channel='Target channel')
+async def removechannel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not (interaction.user.guild_permissions.administrator or interaction.user.guild_permissions.ban_members or interaction.user.guild_permissions.kick_members):
+        await interaction.response.send_message('You do not have permission to configure this.', ephemeral=True)
+        return
+
+    gid = str(interaction.guild_id)
+    key = (channel.id, gid)
+    if key not in CHANNEL_ACTIONS:
+        await interaction.response.send_message(f'Channel {channel.mention} is not configured.', ephemeral=True)
+        return
+
+    del CHANNEL_ACTIONS[key]
+    await interaction.response.send_message(f'Channel {channel.mention} removed.', ephemeral=True)
 
 @bot.event
 async def on_ready():
