@@ -48,6 +48,20 @@ def get_action(prefix):
 def get_match_mode(prefix):
     return 'start' if prefix.startswith('S') else 'contain'
 
+def has_perm(interaction, action):
+    perms = interaction.user.guild_permissions
+    if perms.administrator:
+        return True
+    if action == 'ban':
+        return perms.ban_members
+    if action == 'kick':
+        return perms.kick_members
+    if action == 'mute':
+        return perms.moderate_members
+    if action == 'delete':
+        return perms.manage_messages
+    return False
+
 async def apply_action(message, action):
     member = message.author
     if member.bot:
@@ -149,6 +163,58 @@ async def rules(interaction: discord.Interaction):
         return
 
     await interaction.response.send_message('\n'.join(lines), ephemeral=True)
+
+@bot.tree.command(name='addrule', description='Add a filter pattern at runtime')
+@discord.app_commands.describe(
+    prefix='Rule prefix',
+    pattern='Word or phrase to filter'
+)
+@discord.app_commands.choices(prefix=[
+    discord.app_commands.Choice(name=p, value=p) for p in PREFIXES
+])
+async def addrule(interaction: discord.Interaction, prefix: discord.app_commands.Choice[str], pattern: str):
+    prefix_value = prefix.value
+    action = get_action(prefix_value)
+    if not has_perm(interaction, action):
+        await interaction.response.send_message('You do not have permission to configure this rule.', ephemeral=True)
+        return
+
+    gid = str(interaction.guild_id)
+    key = (prefix_value, gid)
+    if key not in RULES:
+        RULES[key] = []
+    if pattern in RULES[key]:
+        await interaction.response.send_message(f'Pattern `{pattern}` already exists for {prefix_value}.', ephemeral=True)
+        return
+
+    RULES[key].append(pattern)
+    await interaction.response.send_message(f'Added `{pattern}` to {prefix_value}.', ephemeral=True)
+
+@bot.tree.command(name='removerule', description='Remove a filter pattern at runtime')
+@discord.app_commands.describe(
+    prefix='Rule prefix',
+    pattern='Word or phrase to remove'
+)
+@discord.app_commands.choices(prefix=[
+    discord.app_commands.Choice(name=p, value=p) for p in PREFIXES
+])
+async def removerule(interaction: discord.Interaction, prefix: discord.app_commands.Choice[str], pattern: str):
+    prefix_value = prefix.value
+    action = get_action(prefix_value)
+    if not has_perm(interaction, action):
+        await interaction.response.send_message('You do not have permission to configure this rule.', ephemeral=True)
+        return
+
+    gid = str(interaction.guild_id)
+    key = (prefix_value, gid)
+    if key not in RULES or pattern not in RULES[key]:
+        await interaction.response.send_message(f'Pattern `{pattern}` not found for {prefix_value}.', ephemeral=True)
+        return
+
+    RULES[key].remove(pattern)
+    if not RULES[key]:
+        del RULES[key]
+    await interaction.response.send_message(f'Removed `{pattern}` from {prefix_value}.', ephemeral=True)
 
 @bot.event
 async def on_ready():
